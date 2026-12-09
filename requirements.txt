@@ -1,0 +1,9 @@
+torch>=2.5.0
+torchaudio>=2.5.0
+transformers[audio] @ git+https://github.com/huggingface/transformers
+accelerate>=1.0.0
+huggingface_hub>=0.26.0
+onnxruntime>=1.19.0
+soundfile>=0.12.1
+librosa>=0.10.2
+numpy>=1.26.0
