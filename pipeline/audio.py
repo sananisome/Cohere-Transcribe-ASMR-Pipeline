@@ -189,7 +189,7 @@ def load_media_16k(
 
 
 def compress_to_16k_flac(src_path: Path, dst_path: Path) -> Path:
-    """Compress any audio/video to 16 kHz FLAC (preserving stereo up to 2ch) for fast cloud upload."""
+    """Compress any audio/video to 16-bit 16 kHz FLAC (preserving stereo up to 2ch) for fast cloud upload."""
     ch = min(2, _probe_channels_ffmpeg(src_path))
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -204,8 +204,12 @@ def compress_to_16k_flac(src_path: Path, dst_path: Path) -> Path:
         str(ch),
         "-ar",
         "16000",
+        "-sample_fmt",
+        "s16",
         "-c:a",
         "flac",
+        "-compression_level",
+        "8",
         str(dst_path),
     ]
     proc = subprocess.run(cmd, capture_output=True)
@@ -214,3 +218,21 @@ def compress_to_16k_flac(src_path: Path, dst_path: Path) -> Path:
         err = (raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err))[-1000:]
         raise RuntimeError(f"ffmpeg FLAC 预压缩失败 ({src_path.name}): {err}")
     return dst_path
+
+
+def prepare_cloud_upload(src_path: Path, tmp_dir: Path, stem: str = "upload") -> tuple[Path, str]:
+    """Prepare the smallest lossless-or-original audio payload for cloud upload.
+
+    - Always compresses WAV/video/high-bitrate audio to 16-bit 16 kHz FLAC.
+    - If `src_path` is already an audio file and smaller than (or equal to) the 16k FLAC
+      (common for 128-192 kbps MP3/M4A/Opus), uploads `src_path` directly so upload size never grows.
+
+    Returns `(local_file_to_upload, remote_filename)`.
+    """
+    ext = src_path.suffix.lower()
+    flac_path = tmp_dir / f"{stem}.flac"
+    compress_to_16k_flac(src_path, flac_path)
+    if ext in AUDIO_EXTENSIONS and src_path.stat().st_size <= flac_path.stat().st_size:
+        flac_path.unlink(missing_ok=True)
+        return src_path, f"{stem}{ext}"
+    return flac_path, f"{stem}.flac"

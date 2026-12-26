@@ -91,13 +91,27 @@ def export_subtitles(
     formats: list[str],
     meta: Optional[dict] = None,
     full_text: str = "",
+    *,
+    format_subdir: bool = True,
+    ear_tag: str = "",
+    ear_subdir: str = "LR",
+    split_ear_lr: bool = True,
 ) -> list[Path]:
     """Export segments to all requested formats (`srt`, `vtt`, `lrc`, `txt`, `json`)."""
-    base_path.parent.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for fmt in formats:
         f = fmt.strip().lower().lstrip(".")
-        out_file = Path(f"{base_path}.{f}")
+        if f not in ("srt", "vtt", "lrc", "txt", "json"):
+            continue
+        out_file = resolve_subtitle_path(
+            base_path,
+            f,
+            format_subdir=format_subdir,
+            ear_tag=ear_tag,
+            ear_subdir=ear_subdir,
+            split_ear_lr=split_ear_lr,
+        )
+        out_file.parent.mkdir(parents=True, exist_ok=True)
         if f == "srt":
             written.append(write_srt(segments, out_file))
         elif f == "vtt":
@@ -109,3 +123,77 @@ def export_subtitles(
         elif f == "json":
             written.append(write_json(segments, out_file, meta=meta))
     return written
+
+
+def resolve_subtitle_path(
+    base_path: Path,
+    fmt: str,
+    *,
+    format_subdir: bool = True,
+    ear_tag: str = "",
+    ear_subdir: str = "LR",
+    split_ear_lr: bool = True,
+) -> Path:
+    """Build output subtitle path for one format (and optional single-ear track).
+
+    Default layout:
+    - Main: `<out>/<fmt>/<stem>.<fmt>`
+    - Left: `<out>/<fmt>/LR/L/<stem>.L.<fmt>`
+    - Right: `<out>/<fmt>/LR/R/<stem>.R.<fmt>`
+    """
+    f = fmt.strip().lower().lstrip(".")
+    out_dir = base_path.parent
+    if format_subdir:
+        out_dir = out_dir / f
+    if ear_tag:
+        subdir = normalize_ear_subdir(ear_subdir)
+        if subdir:
+            out_dir = out_dir / subdir
+        if split_ear_lr:
+            out_dir = out_dir / ear_tag
+        return out_dir / f"{base_path.name}.{ear_tag}.{f}"
+    return out_dir / f"{base_path.name}.{f}"
+
+
+def normalize_ear_subdir(ear_subdir: str | None) -> str:
+    """Normalize `ear_subdir` ('none'/'flat'/'.'/empty -> '', otherwise cleaned relative subdir)."""
+    val = (ear_subdir or "").strip().strip("/\\")
+    if val.lower() in ("", "none", "flat", "."):
+        return ""
+    return val
+
+
+def resolve_ear_output_base(
+    base_out: Path,
+    ear_tag: str,
+    ear_subdir: str = "LR",
+    split_ear_lr: bool = True,
+) -> Path:
+    """Return output base path for a single-ear subtitle (e.g. `<out>/LR/L/<stem>.L`)."""
+    subdir = normalize_ear_subdir(ear_subdir)
+    out_dir = base_out.parent / subdir if subdir else base_out.parent
+    if split_ear_lr:
+        out_dir = out_dir / ear_tag
+    return out_dir / f"{base_out.name}.{ear_tag}"
+
+
+def map_remote_output_target(
+    base_out: Path,
+    remote_rel_path: str,
+    remote_stem: str = "input",
+) -> Path:
+    """Map a remote relative output path (e.g. `LR/input.L.srt`) to its local target path."""
+    parts = [
+        p
+        for p in Path(remote_rel_path.replace("\\", "/")).parts
+        if p not in ("", ".", "..", "/", "\\")
+    ]
+    if not parts:
+        return base_out
+    rel = Path(*parts)
+    fname = rel.name
+    suffix_part = fname[len(remote_stem):] if fname.startswith(remote_stem) else f".{fname}"
+    target_name = f"{base_out.name}{suffix_part}"
+    if rel.parent == Path("."):
+        return base_out.parent / target_name
+    return base_out.parent / rel.parent / target_name

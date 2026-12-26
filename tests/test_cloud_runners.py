@@ -23,7 +23,7 @@ os.environ.setdefault("MODAL_CONFIG_PATH", str(PROJECT_ROOT / "_sandbox_modal_te
 
 import colab_infer
 import modal_infer
-from pipeline.audio import compress_to_16k_flac
+from pipeline.audio import compress_to_16k_flac, prepare_cloud_upload
 
 
 class CloudRunnersTests(unittest.TestCase):
@@ -46,11 +46,19 @@ class CloudRunnersTests(unittest.TestCase):
         remote_args = colab_infer.build_remote_args_from_ns(args)
         self.assertIn("--no-vad", remote_args)
         self.assertIn("binaural", remote_args)
+        self.assertIn("--ear_subdir", remote_args)
+        self.assertIn("LR", remote_args)
+        self.assertIn("--split_ear_lr", remote_args)
+        self.assertIn("--format_subdir", remote_args)
         setup_src = colab_infer.build_remote_setup_script()
         run_src = colab_infer.build_remote_run_script(remote_args)
         launch_src = colab_infer.build_remote_launch_script("setup", setup_src)
         poll_src = colab_infer.build_remote_poll_script("setup", 0)
-        for src in (setup_src, run_src, launch_src, poll_src):
+        chunk_init_src = colab_infer.build_remote_chunk_init_script()
+        chunk_assemble_src = colab_infer.build_remote_chunk_assemble_script(
+            "/content/cohere_work/upload_parts", "/content/cohere_work/input.flac", 1024, 2
+        )
+        for src in (setup_src, run_src, launch_src, poll_src, chunk_init_src, chunk_assemble_src):
             self.assertTrue(src.isascii())
             compile(src, "<test>", "exec")
 
@@ -65,10 +73,25 @@ class CloudRunnersTests(unittest.TestCase):
 
             compress_to_16k_flac(src, dst)
             self.assertTrue(dst.exists())
+            info = sf.info(str(dst))
+            self.assertEqual(info.subtype, "PCM_16")
             data, sr = sf.read(str(dst), dtype="float32")
             self.assertEqual(sr, 16000)
             self.assertEqual(data.ndim, 2)
             self.assertEqual(data.shape[1], 2)
+
+            up_wav, fname_wav = prepare_cloud_upload(src, td_path, stem="upload")
+            self.assertEqual(fname_wav, "upload.flac")
+            self.assertLess(up_wav.stat().st_size, src.stat().st_size)
+
+            mp3_src = td_path / "small.mp3"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-b:a", "128k", str(mp3_src)],
+                check=True,
+            )
+            up_mp3, fname_mp3 = prepare_cloud_upload(mp3_src, td_path, stem="upload")
+            self.assertEqual(up_mp3, mp3_src)
+            self.assertEqual(fname_mp3, "upload.mp3")
 
     def test_colab_pipeline_mocked_workflow_and_stop(self):
         with tempfile.TemporaryDirectory() as td:
@@ -129,11 +152,16 @@ class CloudRunnersTests(unittest.TestCase):
                     remote_path = cmd[-2]
                     local_target = Path(cmd[-1])
                     if remote_path.endswith("manifest.json"):
-                        local_target.write_text(json.dumps(["input.srt", "input.L.srt"]), encoding="utf-8")
-                    elif remote_path.endswith("input.srt"):
-                        local_target.write_text("1\n00:00:00,000 --> 00:00:01,000\nテスト\n", encoding="utf-8")
-                    elif remote_path.endswith("input.L.srt"):
+                        local_target.write_text(
+                            json.dumps(["srt/input.srt", "srt/LR/L/input.L.srt", "srt/LR/R/input.R.srt"]),
+                            encoding="utf-8",
+                        )
+                    elif remote_path.endswith("srt/LR/L/input.L.srt"):
                         local_target.write_text("1\n00:00:00,000 --> 00:00:01,000\n左テスト\n", encoding="utf-8")
+                    elif remote_path.endswith("srt/LR/R/input.R.srt"):
+                        local_target.write_text("1\n00:00:00,000 --> 00:00:01,000\n右テスト\n", encoding="utf-8")
+                    elif remote_path.endswith("srt/input.srt"):
+                        local_target.write_text("1\n00:00:00,000 --> 00:00:01,000\nテスト\n", encoding="utf-8")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             parser = colab_infer.build_arg_parser({})
@@ -151,8 +179,11 @@ class CloudRunnersTests(unittest.TestCase):
                 rc = colab_infer.run_colab_pipeline(args)
             expected_dir = td_path / "Cohere_Colab云端_T4_双耳分轨"
             self.assertEqual(rc, 0)
-            self.assertTrue((expected_dir / "sample.srt").exists())
-            self.assertTrue((expected_dir / "sample.L.srt").exists())
+            self.assertTrue((expected_dir / "srt" / "sample.srt").exists())
+            self.assertTrue((expected_dir / "srt" / "LR" / "L" / "sample.L.srt").exists())
+            self.assertTrue((expected_dir / "srt" / "LR" / "R" / "sample.R.srt").exists())
+            self.assertFalse((expected_dir / "sample.srt").exists())
+            self.assertFalse((expected_dir / "sample.L.srt").exists())
             self.assertFalse((td_path / "sample.srt").exists())
             self.assertEqual(poll_counts["poll_setup.py"], 3)
             self.assertEqual(poll_counts["poll_infer_1.py"], 2)
@@ -178,6 +209,83 @@ class CloudRunnersTests(unittest.TestCase):
         self.assertTrue(colab_infer.is_non_retryable_colab_error("401 Unauthorized"))
         self.assertTrue(colab_infer.is_non_retryable_colab_error("403 Forbidden"))
         self.assertTrue(colab_infer.is_non_retryable_colab_error("400 Client Error: GPU quota exceeded"))
+        self.assertFalse(
+            colab_infer.is_non_retryable_colab_error(
+                "[colab] Upload failed: ('Connection aborted.', TimeoutError('The write operation timed out'))"
+            )
+        )
+
+    def test_colab_chunked_upload_and_quota_helpers(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "big.bin"
+            payload_bytes = b"0123456789ABCDEF" * 640  # 10240 bytes -> 3 chunks at 4096
+            src.write_bytes(payload_bytes)
+            uploaded_parts: dict[str, bytes] = {}
+            part_calls = {"count": 0}
+            exec_scripts: list[str] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                if "exec" in cmd:
+                    script_name = Path(cmd[-1]).name
+                    exec_scripts.append(script_name)
+                    if script_name == "chunk_assemble.py":
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=f"{colab_infer.UPLOAD_OK_SENTINEL}{len(payload_bytes)}\n",
+                            stderr="",
+                        )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "upload" in cmd:
+                    local_chunk = Path(cmd[-2])
+                    remote_part = cmd[-1]
+                    part_calls["count"] += 1
+                    if remote_part.endswith("part_0001.bin") and part_calls["count"] == 2:
+                        return mock.Mock(
+                            returncode=1,
+                            stdout="",
+                            stderr="[colab] Upload failed: ('Connection aborted.', TimeoutError('The write operation timed out'))",
+                        )
+                    uploaded_parts[remote_part] = local_chunk.read_bytes()
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("colab_infer.subprocess.run", side_effect=fake_run),
+                mock.patch("colab_infer.time.sleep", return_value=None),
+            ):
+                colab_infer.upload_file_resilient(
+                    "colab.exe",
+                    "cohere-asr",
+                    src,
+                    "/content/cohere_work/input.flac",
+                    td_path,
+                    chunk_bytes=4096,
+                )
+
+            self.assertEqual(exec_scripts, ["chunk_init.py", "chunk_assemble.py"])
+            self.assertEqual(len(uploaded_parts), 3)
+            reassembled = b"".join(uploaded_parts[k] for k in sorted(uploaded_parts))
+            self.assertEqual(reassembled, payload_bytes)
+            self.assertFalse((td_path / "_upload_chunk.bin").exists())
+
+        paid_q0 = colab_infer.parse_colab_usage_output(
+            "Current balance: 98.45 compute units\nUsage rate: 1.96/hr\nActive assignments: 1\n"
+        )
+        paid_q1 = colab_infer.parse_colab_usage_output(
+            "Current balance: 97.95 compute units\nUsage rate: 1.96/hr\nActive assignments: 1\n"
+        )
+        self.assertIsNotNone(paid_q0)
+        line_paid = colab_infer.format_colab_quota_line(paid_q1, paid_q0, 900.0)
+        self.assertIn("97.95 CU", line_paid)
+        self.assertIn("0.50 CU", line_paid)
+
+        free_q = colab_infer.parse_colab_usage_output(
+            "Current balance: 0.00 compute units\nUsage rate: 1.96/hr\nActive assignments: 1\n"
+        )
+        line_free = colab_infer.format_colab_quota_line(free_q, free_q, 600.0)
+        self.assertIn("0.00 CU", line_free)
+        self.assertIn("10.0 分钟", line_free)
 
     def test_colab_pipeline_remote_job_failure_stops_session(self):
         with tempfile.TemporaryDirectory() as td:
@@ -232,22 +340,51 @@ class CloudRunnersTests(unittest.TestCase):
         opts = modal_infer.build_modal_options({}, channel_mode="binaural", gpu=None)
         self.assertEqual(opts["channel_mode"], "binaural")
         self.assertEqual(opts["vad_max_speech_s"], 25.0)
+        self.assertTrue(opts["format_subdir"])
+        self.assertEqual(opts["ear_subdir"], "LR")
+        self.assertTrue(opts["split_ear_lr"])
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             media = td_path / "track01.wav"
             media.write_bytes(b"")
             written = modal_infer.write_modal_outputs(
-                {"upload.srt": "srt-body", "upload.L.srt": "left-body"},
+                {
+                    "srt/upload.srt": "srt-body",
+                    "srt/LR/L/upload.L.srt": "left-body",
+                    "srt/LR/R/upload.R.srt": "right-body",
+                    "lrc/upload.lrc": "lrc-body",
+                },
                 media,
                 output_dir="",
                 remote_stem="upload",
                 output_subdir="Cohere_Modal云端_L4_双耳分轨",
             )
             modal_dir = td_path / "Cohere_Modal云端_L4_双耳分轨"
-            self.assertEqual({p.name for p in written}, {"track01.srt", "track01.L.srt"})
-            self.assertEqual((modal_dir / "track01.srt").read_text(encoding="utf-8"), "srt-body")
+            self.assertEqual(
+                {p.relative_to(modal_dir).as_posix() for p in written},
+                {"srt/track01.srt", "srt/LR/L/track01.L.srt", "srt/LR/R/track01.R.srt", "lrc/track01.lrc"},
+            )
+            self.assertEqual((modal_dir / "srt" / "track01.srt").read_text(encoding="utf-8"), "srt-body")
+            self.assertEqual((modal_dir / "srt" / "LR" / "L" / "track01.L.srt").read_text(encoding="utf-8"), "left-body")
+            self.assertEqual((modal_dir / "srt" / "LR" / "R" / "track01.R.srt").read_text(encoding="utf-8"), "right-body")
+            self.assertEqual((modal_dir / "lrc" / "track01.lrc").read_text(encoding="utf-8"), "lrc-body")
+            self.assertFalse((modal_dir / "track01.srt").exists())
+            self.assertFalse((modal_dir / "track01.L.srt").exists())
             self.assertFalse((td_path / "track01.srt").exists())
+
+        cost_l4 = modal_infer.estimate_modal_cost("L4", 3600.0)
+        self.assertAlmostEqual(cost_l4, 0.87, places=3)
+        line_modal = modal_infer.format_modal_quota_line(
+            file_cost=0.05,
+            session_cost=0.10,
+            cur_summary={"metered_cost": 1.25, "billed_cost": 0.00},
+            initial_summary={"metered_cost": 1.20, "billed_cost": 0.00},
+            monthly_credit=30.0,
+        )
+        self.assertIn("$0.0500", line_modal)
+        self.assertIn("1.30", line_modal)
+        self.assertIn("28.70", line_modal)
 
     def test_modal_module_imports_without_local_infer_or_pipeline(self):
         with tempfile.TemporaryDirectory() as td:

@@ -18,7 +18,7 @@ from pipeline.postprocess import (
     group_aligned_tokens,
     merge_binaural_segments,
 )
-from pipeline.subtitles import export_subtitles
+from pipeline.subtitles import export_subtitles, map_remote_output_target, resolve_subtitle_path
 
 
 class PipelineUnitTests(unittest.TestCase):
@@ -86,16 +86,18 @@ class PipelineUnitTests(unittest.TestCase):
             base = td_path / "sample"
             written = export_subtitles(segs, base, ["srt", "vtt", "lrc", "txt", "json"], meta={"ok": True})
             self.assertEqual(len(written), 5)
-            self.assertIn("00:00:00,500 --> 00:00:02,340", (td_path / "sample.srt").read_text(encoding="utf-8"))
-            self.assertTrue((td_path / "sample.vtt").read_text(encoding="utf-8").startswith("WEBVTT"))
-            self.assertIn("[00:00.50]テスト字幕一行目", (td_path / "sample.lrc").read_text(encoding="utf-8"))
-            data = json.loads((td_path / "sample.json").read_text(encoding="utf-8"))
+            self.assertIn("00:00:00,500 --> 00:00:02,340", (td_path / "srt" / "sample.srt").read_text(encoding="utf-8"))
+            self.assertTrue((td_path / "vtt" / "sample.vtt").read_text(encoding="utf-8").startswith("WEBVTT"))
+            self.assertIn("[00:00.50]テスト字幕一行目", (td_path / "lrc" / "sample.lrc").read_text(encoding="utf-8"))
+            data = json.loads((td_path / "json" / "sample.json").read_text(encoding="utf-8"))
             self.assertEqual(len(data["segments"]), 2)
+            self.assertTrue(infer.all_outputs_exist(base, ["srt", "lrc"], format_subdir=True))
+            self.assertFalse(infer.all_outputs_exist(base, ["srt", "lrc"], format_subdir=False))
 
-            # Also verify dotted base names (e.g. ".L" / ".R") do not get stripped
-            ear_written = export_subtitles(segs, Path(f"{base}.L"), ["srt"])
-            self.assertEqual(ear_written[0].name, "sample.L.srt")
-            self.assertTrue(ear_written[0].exists())
+            # Also verify flat mode (format_subdir=False) and dotted base names
+            flat_written = export_subtitles(segs, Path(f"{base}.L"), ["srt"], format_subdir=False)
+            self.assertEqual(flat_written[0], td_path / "sample.L.srt")
+            self.assertTrue(flat_written[0].exists())
 
             # Test collect_media_files filters non-media
             (td_path / "a.wav").write_bytes(b"")
@@ -111,6 +113,68 @@ class PipelineUnitTests(unittest.TestCase):
         self.assertEqual(args.channel_mode, "binaural")
         self.assertEqual(args.output_format, "srt,vtt")
         self.assertEqual(args.output_subdir, "auto")
+        self.assertTrue(args.format_subdir)
+        self.assertEqual(args.ear_subdir, "LR")
+        self.assertTrue(args.split_ear_lr)
+        args_custom = parser.parse_args(["--no-format_subdir", "--ear_subdir", "ears", "--no-split_ear_lr", "foo.wav"])
+        self.assertFalse(args_custom.format_subdir)
+        self.assertEqual(args_custom.ear_subdir, "ears")
+        self.assertFalse(args_custom.split_ear_lr)
+
+    def test_ear_subtitle_subfolder_and_remote_mapping(self):
+        segs = [{"start": 0.5, "end": 2.0, "text": "耳元囁き"}]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            base = td_path / "track.01"
+            main_written = export_subtitles(segs, base, ["srt", "lrc"])
+            self.assertEqual(
+                main_written,
+                [td_path / "srt" / "track.01.srt", td_path / "lrc" / "track.01.lrc"],
+            )
+
+            left_written = export_subtitles(segs, base, ["srt", "lrc"], ear_tag="L")
+            right_written = export_subtitles(segs, base, ["srt", "lrc"], ear_tag="R")
+            self.assertEqual(
+                left_written,
+                [
+                    td_path / "srt" / "LR" / "L" / "track.01.L.srt",
+                    td_path / "lrc" / "LR" / "L" / "track.01.L.lrc",
+                ],
+            )
+            self.assertEqual(
+                right_written,
+                [
+                    td_path / "srt" / "LR" / "R" / "track.01.R.srt",
+                    td_path / "lrc" / "LR" / "R" / "track.01.R.lrc",
+                ],
+            )
+            self.assertTrue(all(p.exists() for p in left_written + right_written))
+
+            self.assertEqual(
+                resolve_subtitle_path(base, "srt", format_subdir=True, ear_tag="L", ear_subdir="LR", split_ear_lr=False),
+                td_path / "srt" / "LR" / "track.01.L.srt",
+            )
+            self.assertEqual(
+                resolve_subtitle_path(base, "srt", format_subdir=True, ear_tag="R", ear_subdir="none", split_ear_lr=True),
+                td_path / "srt" / "R" / "track.01.R.srt",
+            )
+            self.assertEqual(
+                resolve_subtitle_path(base, "srt", format_subdir=False, ear_tag="R", ear_subdir="none", split_ear_lr=False),
+                td_path / "track.01.R.srt",
+            )
+
+            self.assertEqual(
+                map_remote_output_target(base, "srt/input.srt", remote_stem="input"),
+                td_path / "srt" / "track.01.srt",
+            )
+            self.assertEqual(
+                map_remote_output_target(base, "srt/LR/L/input.L.srt", remote_stem="input"),
+                td_path / "srt" / "LR" / "L" / "track.01.L.srt",
+            )
+            self.assertEqual(
+                map_remote_output_target(base, "lrc/LR/R/input.R.lrc", remote_stem="input"),
+                td_path / "lrc" / "LR" / "R" / "track.01.R.lrc",
+            )
 
     def test_per_mode_output_subdirs(self):
         subdirs = {

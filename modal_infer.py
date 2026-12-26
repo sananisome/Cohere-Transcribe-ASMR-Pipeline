@@ -142,6 +142,9 @@ class CohereASMRWorker:
                 return res, v_stats
 
             formats = list(opts.get("output_formats", ["srt", "lrc"]))
+            format_subdir = bool(opts.get("format_subdir", True))
+            ear_subdir = opts.get("ear_subdir", "LR")
+            split_ear_lr = bool(opts.get("split_ear_lr", True))
             written: list[Path] = []
             telemetry: dict = {"duration_sec": round(dur, 2), "effective_mode": mode, "stereo_info": stereo_info}
 
@@ -159,11 +162,33 @@ class CohereASMRWorker:
                     "vad_left": vad_l,
                     "vad_right": vad_r,
                 }
-                written.extend(export_subtitles(merged, base_out, formats, meta=meta))
+                written.extend(
+                    export_subtitles(merged, base_out, formats, meta=meta, format_subdir=format_subdir)
+                )
                 if opts.get("save_ear_subtitles", True):
                     ear_fmts = [f for f in formats if f in ("srt", "vtt", "lrc", "txt")] or ["srt"]
-                    written.extend(export_subtitles(res_l["segments"], Path(f"{base_out}.L"), ear_fmts))
-                    written.extend(export_subtitles(res_r["segments"], Path(f"{base_out}.R"), ear_fmts))
+                    written.extend(
+                        export_subtitles(
+                            res_l["segments"],
+                            base_out,
+                            ear_fmts,
+                            format_subdir=format_subdir,
+                            ear_tag="L",
+                            ear_subdir=ear_subdir,
+                            split_ear_lr=split_ear_lr,
+                        )
+                    )
+                    written.extend(
+                        export_subtitles(
+                            res_r["segments"],
+                            base_out,
+                            ear_fmts,
+                            format_subdir=format_subdir,
+                            ear_tag="R",
+                            ear_subdir=ear_subdir,
+                            split_ear_lr=split_ear_lr,
+                        )
+                    )
                 telemetry["peak_vram_mb"] = max(res_l["peak_vram_mb"], res_r["peak_vram_mb"])
                 telemetry["asr_sec"] = round(res_l["elapsed_sec"] + res_r["elapsed_sec"], 2)
             else:
@@ -176,12 +201,19 @@ class CohereASMRWorker:
                     "vad": vad_stats,
                 }
                 written.extend(
-                    export_subtitles(res["segments"], base_out, formats, meta=meta, full_text=res["text"])
+                    export_subtitles(
+                        res["segments"],
+                        base_out,
+                        formats,
+                        meta=meta,
+                        full_text=res["text"],
+                        format_subdir=format_subdir,
+                    )
                 )
                 telemetry["peak_vram_mb"] = res["peak_vram_mb"]
                 telemetry["asr_sec"] = res["elapsed_sec"]
 
-            outputs = {p.name: p.read_text(encoding="utf-8") for p in written}
+            outputs = {p.relative_to(out_dir).as_posix(): p.read_text(encoding="utf-8") for p in written}
             return {"outputs": outputs, "telemetry": telemetry}
 
 
@@ -194,6 +226,8 @@ def build_modal_options(defaults: dict, **overrides) -> dict:
         "binaural_corr_threshold": defaults.get("binaural_corr_threshold", 0.85),
         "binaural_label": defaults.get("binaural_label", "tag"),
         "save_ear_subtitles": defaults.get("save_ear_subtitles", True),
+        "ear_subdir": defaults.get("ear_subdir", "LR"),
+        "split_ear_lr": defaults.get("split_ear_lr", True),
         "vad_enabled": defaults.get("vad_enabled", True),
         "vad_repo": defaults.get("vad_repo", "TransWithAI/Whisper-Vad-EncDec-ASMR-onnx"),
         "vad_threshold": defaults.get("vad_threshold", 0.5),
@@ -206,9 +240,65 @@ def build_modal_options(defaults: dict, **overrides) -> dict:
         "batch_size": defaults.get("batch_size", 1),
         "dedup_loops": defaults.get("dedup_loops", True),
         "output_formats": defaults.get("output_formats", ["srt", "lrc"]),
+        "format_subdir": defaults.get("format_subdir", True),
     }
     opts.update({k: v for k, v in overrides.items() if v is not None})
     return opts
+
+
+_MODAL_GPU_RATES_PER_HR = {
+    "T4": 0.59,
+    "L4": 0.80,
+    "A10G": 1.10,
+    "L40S": 1.95,
+    "A100": 2.50,
+    "A100-40GB": 2.10,
+    "A100-80GB": 2.50,
+    "H100": 3.95,
+    "H200": 4.54,
+    "B200": 6.25,
+}
+_MODAL_CPU_MEM_OVERHEAD_PER_HR = 0.07
+
+
+def estimate_modal_cost(gpu: str, elapsed_sec: float) -> float:
+    """Estimate Modal compute cost in USD from GPU type and active execution duration."""
+    rate = _MODAL_GPU_RATES_PER_HR.get((gpu or "L4").upper(), 0.80) + _MODAL_CPU_MEM_OVERHEAD_PER_HR
+    return rate * max(0.0, elapsed_sec) / 3600.0
+
+
+def query_modal_billing_summary() -> dict | None:
+    """Query current month billing summary from Modal safely without failing the run."""
+    try:
+        summary = modal.Workspace.from_context().billing.summary("this month")
+        return {
+            "metered_cost": float(summary.metered_cost),
+            "billed_cost": float(summary.billed_cost),
+        }
+    except Exception:
+        return None
+
+
+def format_modal_quota_line(
+    file_cost: float,
+    session_cost: float,
+    cur_summary: dict | None,
+    initial_summary: dict | None,
+    monthly_credit: float = 30.0,
+) -> str:
+    """Format a concise Chinese status line summarizing Modal per-file cost and remaining credit."""
+    parts = [f"本曲估算约 ${file_cost:.4f}", f"本轮累计 ~${session_cost:.4f}"]
+    if cur_summary is not None:
+        base_metered = initial_summary["metered_cost"] if initial_summary is not None else cur_summary["metered_cost"]
+        est_month_used = max(cur_summary["metered_cost"], base_metered + session_cost)
+        parts.append(f"本月账面已用 ${est_month_used:.2f}（实扣 ${cur_summary['billed_cost']:.2f}）")
+        if monthly_credit > 0:
+            est_left = max(0.0, monthly_credit - est_month_used)
+            parts.append(f"按月赠金 ${monthly_credit:.0f} 估算剩余 ~${est_left:.2f}")
+    elif monthly_credit > 0:
+        est_left = max(0.0, monthly_credit - session_cost)
+        parts.append(f"未获取月度账单（按月赠金 ${monthly_credit:.0f} 扣减本轮剩余 ~${est_left:.2f}）")
+    return "  [额度] " + " | ".join(parts)
 
 
 def write_modal_outputs(
@@ -219,15 +309,16 @@ def write_modal_outputs(
     output_subdir: str = "",
 ) -> list[Path]:
     import infer as local_infer
+    from pipeline.subtitles import map_remote_output_target
 
     base_out = local_infer.resolve_output_base(
         media_path, output_dir, output_subdir=output_subdir, create_dir=True
     )
     base_out.parent.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    for fname, content in outputs.items():
-        suffix_part = fname[len(remote_stem):] if fname.startswith(remote_stem) else f".{fname}"
-        target = Path(f"{base_out}{suffix_part}")
+    for rel_path, content in outputs.items():
+        target = map_remote_output_target(base_out, rel_path, remote_stem=remote_stem)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         written.append(target)
     return written
@@ -242,19 +333,24 @@ def main(
     transcript_mode: str = "",
     channel_mode: str = "binaural",
     binaural_label: str = "tag",
+    ear_subdir: str = "",
+    split_ear_lr: bool = True,
     vad: bool = True,
     vad_max_speech_s: float = 25.0,
     vad_min_silence_ms: int = 500,
     timestamps: bool = True,
     output_format: str = "srt,lrc",
+    format_subdir: bool = True,
     output_dir: str = "",
     output_subdir: str = "auto",
+    monthly_credit: float = 30.0,
     overwrite: bool = False,
     recursive: bool = True,
 ):
     """Submit local audio/video files to Modal GPU workers and write subtitles back locally."""
+    import time
     import infer as local_infer
-    from pipeline.audio import collect_media_files, compress_to_16k_flac
+    from pipeline.audio import collect_media_files, prepare_cloud_upload
 
     if not input_path.strip():
         print("=" * 60)
@@ -276,11 +372,14 @@ def main(
         transcript_mode=transcript_mode or None,
         channel_mode=channel_mode,
         binaural_label=binaural_label,
+        ear_subdir=ear_subdir or None,
+        split_ear_lr=split_ear_lr,
         vad_enabled=vad,
         vad_max_speech_s=vad_max_speech_s,
         vad_min_silence_ms=vad_min_silence_ms,
         timestamps=timestamps,
         output_formats=formats,
+        format_subdir=format_subdir,
     )
 
     raw_items = [p for p in input_path.split(";") if p.strip()]
@@ -303,7 +402,9 @@ def main(
         base_out = local_infer.resolve_output_base(
             mp, output_dir, output_subdir=effective_subdir, create_dir=False
         )
-        if not overwrite and local_infer.all_outputs_exist(base_out, formats):
+        if not overwrite and local_infer.all_outputs_exist(
+            base_out, formats, format_subdir=opts["format_subdir"]
+        ):
             print(f"[SKIP] 已存在全部目标输出，跳过: {mp.name}")
         else:
             pending.append(mp)
@@ -314,6 +415,8 @@ def main(
 
     subdir_msg = f" | 输出子目录: {effective_subdir}" if (not output_dir and effective_subdir) else ""
     print(f"[*] 连接 Modal 云端 GPU ({gpu})，共 {len(pending)} 个待处理文件...{subdir_msg}")
+    initial_billing = query_modal_billing_summary()
+    session_cost = 0.0
     WorkerCls = CohereASMRWorker.with_options(gpu=gpu)
     worker = WorkerCls()
 
@@ -321,11 +424,17 @@ def main(
         td_path = Path(td)
         for idx, mp in enumerate(pending, 1):
             print(f"\n[{idx}/{len(pending)}] 本地预压缩并提交 Modal: {mp.name}")
-            flac_path = td_path / "upload.flac"
-            compress_to_16k_flac(mp, flac_path)
-            payload = flac_path.read_bytes()
-            print(f"  上传体积: {len(payload) / (1024 * 1024):.2f} MB | 等待云端 {gpu} 推理...")
-            res = worker.process_audio.remote("upload.flac", payload, opts)
+            src_mb = mp.stat().st_size / (1024 * 1024)
+            upload_path, remote_fname = prepare_cloud_upload(mp, td_path, stem="upload")
+            payload = upload_path.read_bytes()
+            up_mb = len(payload) / (1024 * 1024)
+            if upload_path == mp:
+                print(f"  原音频 ({src_mb:.2f} MB) 已小于 16k FLAC，直接原样上传 | 等待云端 {gpu} 推理...")
+            else:
+                print(f"  16k 16-bit FLAC 预压缩: {src_mb:.2f} MB -> {up_mb:.2f} MB | 等待云端 {gpu} 推理...")
+            t_call0 = time.monotonic()
+            res = worker.process_audio.remote(remote_fname, payload, opts)
+            call_sec = time.monotonic() - t_call0
             saved = write_modal_outputs(
                 res["outputs"],
                 mp,
@@ -340,3 +449,15 @@ def main(
             )
             for sp in saved:
                 print(f"      - {sp}")
+            file_cost = estimate_modal_cost(gpu, call_sec)
+            session_cost += file_cost
+            cur_billing = query_modal_billing_summary()
+            print(
+                format_modal_quota_line(
+                    file_cost,
+                    session_cost,
+                    cur_billing,
+                    initial_billing,
+                    monthly_credit=monthly_credit,
+                )
+            )

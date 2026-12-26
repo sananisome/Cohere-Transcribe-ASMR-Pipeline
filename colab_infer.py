@@ -19,10 +19,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import infer as local_infer
-from pipeline.audio import collect_media_files, compress_to_16k_flac
+from pipeline.audio import collect_media_files, compress_to_16k_flac, prepare_cloud_upload
+from pipeline.subtitles import map_remote_output_target
 
 DEFAULT_POLL_INTERVAL = 6.0
 POLL_SENTINEL = "COHERE_POLL_JSON:"
+UPLOAD_CHUNK_BYTES = 512 * 1024
+UPLOAD_OK_SENTINEL = "COHERE_UPLOAD_OK:"
 
 
 def find_colab_cli(explicit: str = "") -> str:
@@ -104,6 +107,9 @@ def is_non_retryable_colab_error(detail: str) -> bool:
         "connecttimeout",
         "unexpected_eof_while_reading",
         "timed out",
+        "timeouterror",
+        "connection aborted",
+        "write operation timed out",
     )
     if any(m in lower for m in transient_markers):
         return False
@@ -152,6 +158,203 @@ def run_colab_cmd_with_retry(
             print(f"[colab] 命令短暂中断，{retry_delay * attempt:.0f}s 后重试 ({attempt}/{retries - 1})...")
             time.sleep(retry_delay * attempt)
     raise RuntimeError("unreachable")
+
+
+def build_remote_chunk_init_script(parts_dir: str = "/content/cohere_work/upload_parts") -> str:
+    """Build pure-ASCII script to reset remote chunk staging directory."""
+    parts_lit = json.dumps(parts_dir, ensure_ascii=True)
+    return (
+        "import os, shutil\n"
+        f"d = {parts_lit}\n"
+        "shutil.rmtree(d, ignore_errors=True)\n"
+        "os.makedirs(d, exist_ok=True)\n"
+    )
+
+
+def build_remote_chunk_assemble_script(
+    parts_dir: str,
+    remote_path: str,
+    expected_size: int,
+    n_parts: int,
+) -> str:
+    """Build pure-ASCII script to assemble uploaded chunks and verify exact byte size."""
+    parts_lit = json.dumps(parts_dir, ensure_ascii=True)
+    remote_lit = json.dumps(remote_path, ensure_ascii=True)
+    sentinel_lit = json.dumps(UPLOAD_OK_SENTINEL, ensure_ascii=True)
+    return (
+        "import os, shutil\n"
+        f"parts_dir = {parts_lit}\n"
+        f"remote_path = {remote_lit}\n"
+        f"expected = {int(expected_size)}\n"
+        f"n_parts = {int(n_parts)}\n"
+        "os.makedirs(os.path.dirname(remote_path) or '/content', exist_ok=True)\n"
+        "tmp_path = remote_path + '.tmp'\n"
+        "written = 0\n"
+        "with open(tmp_path, 'wb') as out_f:\n"
+        "    for idx in range(n_parts):\n"
+        "        part_p = os.path.join(parts_dir, f'part_{idx:04d}.bin')\n"
+        "        with open(part_p, 'rb') as in_f:\n"
+        "            data = in_f.read()\n"
+        "        out_f.write(data)\n"
+        "        written += len(data)\n"
+        "if written != expected:\n"
+        "    raise RuntimeError(f'chunk assembly size mismatch: {written} != {expected}')\n"
+        "os.replace(tmp_path, remote_path)\n"
+        "shutil.rmtree(parts_dir, ignore_errors=True)\n"
+        f"print({sentinel_lit} + str(written), flush=True)\n"
+    )
+
+
+def upload_file_resilient(
+    colab_bin: str,
+    session: str,
+    local_path: Path,
+    remote_path: str,
+    work_dir: Path,
+    auth_mode: str = "oauth2",
+    config_file: str = "",
+    chunk_bytes: int = UPLOAD_CHUNK_BYTES,
+) -> None:
+    """Upload a local file cleanly to Colab, chunking large payloads to avoid proxy write timeouts."""
+    total_size = local_path.stat().st_size
+    if total_size <= chunk_bytes:
+        run_colab_cmd_with_retry(
+            colab_bin,
+            ["upload", "-s", session, str(local_path), remote_path],
+            auth_mode=auth_mode,
+            config_file=config_file,
+            retries=4,
+            retry_delay=2.0,
+        )
+        return
+
+    n_parts = (total_size + chunk_bytes - 1) // chunk_bytes
+    parts_dir = "/content/cohere_work/upload_parts"
+    print(f"  [*] 启用分片稳定上传 ({total_size / (1024 * 1024):.2f} MB -> {n_parts} 片)...")
+
+    init_file = work_dir / "chunk_init.py"
+    init_file.write_text(build_remote_chunk_init_script(parts_dir), encoding="ascii")
+    run_colab_cmd_with_retry(
+        colab_bin,
+        ["exec", "-s", session, "--timeout", "30", "-f", str(init_file)],
+        auth_mode=auth_mode,
+        config_file=config_file,
+        capture=True,
+        retries=3,
+    )
+
+    chunk_tmp = work_dir / "_upload_chunk.bin"
+    last_milestone = -1
+    try:
+        with open(local_path, "rb") as src_f:
+            for idx in range(n_parts):
+                buf = src_f.read(chunk_bytes)
+                chunk_tmp.write_bytes(buf)
+                remote_part = f"{parts_dir}/part_{idx:04d}.bin"
+                run_colab_cmd_with_retry(
+                    colab_bin,
+                    ["upload", "-s", session, str(chunk_tmp), remote_part],
+                    auth_mode=auth_mode,
+                    config_file=config_file,
+                    capture=True,
+                    retries=5,
+                    retry_delay=2.0,
+                )
+                pct = int((idx + 1) * 100 / n_parts)
+                milestone = pct // 25
+                if milestone > last_milestone or idx + 1 == n_parts:
+                    last_milestone = milestone
+                    print(f"  上传分片: {idx + 1}/{n_parts} ({pct}%)")
+    finally:
+        chunk_tmp.unlink(missing_ok=True)
+
+    assemble_file = work_dir / "chunk_assemble.py"
+    assemble_file.write_text(
+        build_remote_chunk_assemble_script(parts_dir, remote_path, total_size, n_parts),
+        encoding="ascii",
+    )
+    proc = run_colab_cmd_with_retry(
+        colab_bin,
+        ["exec", "-s", session, "--timeout", "60", "-f", str(assemble_file)],
+        auth_mode=auth_mode,
+        config_file=config_file,
+        capture=True,
+        retries=3,
+    )
+    if UPLOAD_OK_SENTINEL not in (proc.stdout or ""):
+        raise RuntimeError(f"远端分片合并未确认完成: {(proc.stdout or '').strip()}")
+
+
+def parse_colab_usage_output(text: str) -> dict | None:
+    """Parse `colab usage` stdout into balance/rate/active counts."""
+    m_bal = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", text, re.IGNORECASE)
+    if not m_bal:
+        return None
+    m_rate = re.search(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", text, re.IGNORECASE)
+    m_act = re.search(r"Active assignments:\s*([0-9]+)", text, re.IGNORECASE)
+    return {
+        "balance": float(m_bal.group(1)),
+        "rate_per_hr": float(m_rate.group(1)) if m_rate else 0.0,
+        "active": int(m_act.group(1)) if m_act else 0,
+    }
+
+
+def query_colab_quota(
+    colab_bin: str,
+    auth_mode: str = "oauth2",
+    config_file: str = "",
+) -> dict | None:
+    """Query `colab usage` safely; never raise so quota lookup cannot interrupt ASR."""
+    cmd = [colab_bin, f"--auth={auth_mode}"]
+    if config_file:
+        cmd.extend(["--config", config_file])
+    cmd.append("usage")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            return None
+        return parse_colab_usage_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    except Exception:
+        return None
+
+
+def format_colab_quota_line(
+    cur_quota: dict | None,
+    initial_quota: dict | None,
+    elapsed_sec: float,
+) -> str:
+    """Format a concise Chinese status line summarizing remaining Colab compute units / session duration."""
+    elapsed_min = max(0.0, elapsed_sec) / 60.0
+    if cur_quota is None:
+        return f"  [额度] 暂未获取到 Colab 计算单元信息（本次会话已运行 {elapsed_min:.1f} 分钟）"
+
+    bal = cur_quota["balance"]
+    rate = cur_quota["rate_per_hr"]
+    has_paid_cu = bal > 0 or (initial_quota is not None and initial_quota["balance"] > 0)
+    if has_paid_cu:
+        parts = [f"Colab 剩余计算单元: {bal:.2f} CU"]
+        if initial_quota is not None:
+            spent = initial_quota["balance"] - bal
+            if spent >= 0:
+                parts.append(f"本轮已消耗 {spent:.2f} CU")
+        if rate > 0:
+            est_hrs = bal / rate
+            parts.append(f"当前速率 {rate:.2f} CU/h（约可续 {est_hrs:.1f}h）")
+        parts.append(f"已运行 {elapsed_min:.1f} 分钟")
+        return "  [额度] " + " | ".join(parts)
+
+    rate_note = f" | 等效速率 {rate:.2f} CU/h" if rate > 0 else ""
+    return (
+        f"  [额度] Colab 账户余额: 0.00 CU（免费版为动态 GPU 额度，Google 未公开精确剩余分钟数）"
+        f"{rate_note} | 本次已运行 {elapsed_min:.1f} 分钟"
+    )
 
 
 def _streaming_runner_helper() -> str:
@@ -236,8 +439,9 @@ def build_remote_setup_script() -> str:
     )
 
 
-def build_remote_run_script(remote_args: list[str]) -> str:
+def build_remote_run_script(remote_args: list[str], remote_input: str = "/content/cohere_work/input.flac") -> str:
     args_literal = json.dumps(remote_args, ensure_ascii=True)
+    input_literal = json.dumps(remote_input, ensure_ascii=True)
     return (
         "import glob, json, os, shutil, subprocess, sys\n"
         + _streaming_runner_helper()
@@ -247,9 +451,13 @@ def build_remote_run_script(remote_args: list[str]) -> str:
         "env = os.environ.copy()\n"
         "env['PYTHONUNBUFFERED'] = '1'\n"
         "env['PYTHONIOENCODING'] = 'utf-8'\n"
-        f"cmd = [sys.executable, '-u', '/content/cohere_pipeline/infer.py', '/content/cohere_work/input.flac', '--output_dir', out_dir, '--overwrite', *{args_literal}]\n"
+        f"cmd = [sys.executable, '-u', '/content/cohere_pipeline/infer.py', {input_literal}, '--output_dir', out_dir, '--overwrite', *{args_literal}]\n"
         "_run_live(cmd, env=env)\n"
-        "files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(out_dir, '*')) if os.path.isfile(p))\n"
+        "files = sorted(\n"
+        "    os.path.relpath(os.path.join(root, fn), out_dir).replace(os.sep, '/')\n"
+        "    for root, _, fns in os.walk(out_dir)\n"
+        "    for fn in fns\n"
+        ")\n"
         "open('/content/cohere_work/manifest.json', 'w', encoding='utf-8').write(json.dumps(files, ensure_ascii=False))\n"
         "print('[colab] produced files:', files, flush=True)\n"
     )
@@ -489,10 +697,13 @@ def build_remote_args_from_ns(args: argparse.Namespace) -> list[str]:
         "--vad_speech_pad_ms", str(args.vad_speech_pad_ms),
         "--vad_max_speech_s", str(args.vad_max_speech_s),
         "--batch_size", str(args.batch_size),
+        "--ear_subdir", getattr(args, "ear_subdir", "LR"),
         "--output_format", args.output_format,
     ]
     remote.append("--vad" if args.vad_enabled else "--no-vad")
     remote.append("--save_ear_subtitles" if args.save_ear_subtitles else "--no-save_ear_subtitles")
+    remote.append("--split_ear_lr" if getattr(args, "split_ear_lr", True) else "--no-split_ear_lr")
+    remote.append("--format_subdir" if getattr(args, "format_subdir", True) else "--no-format_subdir")
     remote.append("--timestamps" if args.timestamps else "--no-timestamps")
     remote.append("--dedup_loops" if args.dedup_loops else "--no-dedup_loops")
     return remote
@@ -543,7 +754,9 @@ def run_colab_pipeline(args: argparse.Namespace) -> int:
         base_out = local_infer.resolve_output_base(
             mp, args.output_dir, output_subdir=effective_subdir, create_dir=False
         )
-        if not args.overwrite and local_infer.all_outputs_exist(base_out, formats):
+        if not args.overwrite and local_infer.all_outputs_exist(
+            base_out, formats, format_subdir=args.format_subdir
+        ):
             print(f"[SKIP] 已存在全部目标输出，跳过: {mp.name}")
         else:
             pending.append(mp)
@@ -574,11 +787,20 @@ def run_colab_pipeline(args: argparse.Namespace) -> int:
                 config_file=args.colab_config,
             )
             session_created = True
+            session_t0 = time.monotonic()
+            initial_quota = query_colab_quota(
+                colab_bin, auth_mode=args.auth_mode, config_file=args.colab_config
+            )
+            if initial_quota is not None:
+                print(format_colab_quota_line(initial_quota, None, 0.0))
 
             print(f"[*] 上传流水线代码 ({zip_path.stat().st_size / 1024:.1f} KB)...")
-            run_colab_cmd_with_retry(
+            upload_file_resilient(
                 colab_bin,
-                ["upload", "-s", args.session, str(zip_path), "/content/cohere_pipeline.zip"],
+                args.session,
+                zip_path,
+                "/content/cohere_pipeline.zip",
+                td_path,
                 auth_mode=args.auth_mode,
                 config_file=args.colab_config,
             )
@@ -596,23 +818,32 @@ def run_colab_pipeline(args: argparse.Namespace) -> int:
 
             for idx, media_path in enumerate(pending, 1):
                 print(f"\n[{idx}/{len(pending)}] 本地预压缩并上传: {media_path.name}")
-                flac_path = td_path / f"upload_{idx}.flac"
-                compress_to_16k_flac(media_path, flac_path)
-                print(f"  压缩后体积: {flac_path.stat().st_size / (1024 * 1024):.2f} MB")
+                src_mb = media_path.stat().st_size / (1024 * 1024)
+                upload_path, remote_fname = prepare_cloud_upload(media_path, td_path, stem="input")
+                up_mb = upload_path.stat().st_size / (1024 * 1024)
+                if upload_path == media_path:
+                    print(f"  原音频 ({src_mb:.2f} MB) 已小于 16k FLAC，直接原样上传")
+                else:
+                    print(f"  16k 16-bit FLAC 预压缩: {src_mb:.2f} MB -> {up_mb:.2f} MB")
 
-                run_colab_cmd_with_retry(
+                remote_input_path = f"/content/cohere_work/{remote_fname}"
+                upload_file_resilient(
                     colab_bin,
-                    ["upload", "-s", args.session, str(flac_path), "/content/cohere_work/input.flac"],
+                    args.session,
+                    upload_path,
+                    remote_input_path,
+                    td_path,
                     auth_mode=args.auth_mode,
                     config_file=args.colab_config,
                 )
 
                 print("  [*] 在 Colab GPU 上执行 Whisper-VAD + Cohere ASR（后台守护 + 断线自动重连）...")
+                file_run_source = build_remote_run_script(remote_args, remote_input=remote_input_path)
                 run_remote_job(
                     colab_bin,
                     args.session,
                     f"infer_{idx}",
-                    run_source,
+                    file_run_source,
                     td_path,
                     auth_mode=args.auth_mode,
                     config_file=args.colab_config,
@@ -631,17 +862,22 @@ def run_colab_pipeline(args: argparse.Namespace) -> int:
                 )
                 base_out.parent.mkdir(parents=True, exist_ok=True)
 
-                for fname in produced:
-                    # input.<ext> -> <media_stem>.<ext>, input.L.srt -> <media_stem>.L.srt
-                    suffix_part = fname[len("input"):] if fname.startswith("input") else f".{fname}"
-                    target = Path(f"{base_out}{suffix_part}")
+                for rel_path in produced:
+                    rel_posix = rel_path.replace("\\", "/").lstrip("/")
+                    target = map_remote_output_target(base_out, rel_posix, remote_stem="input")
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     run_colab_cmd_with_retry(
                         colab_bin,
-                        ["download", "-s", args.session, f"/content/cohere_work/out/{fname}", str(target)],
+                        ["download", "-s", args.session, f"/content/cohere_work/out/{rel_posix}", str(target)],
                         auth_mode=args.auth_mode,
                         config_file=args.colab_config,
                     )
                     print(f"  [+] 已拉回: {target}")
+
+                cur_quota = query_colab_quota(
+                    colab_bin, auth_mode=args.auth_mode, config_file=args.colab_config
+                )
+                print(format_colab_quota_line(cur_quota, initial_quota, time.monotonic() - session_t0))
 
         except Exception as exc:
             print(f"\n[-] Colab 云端执行中断: {exc}")

@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from pipeline.asr import CohereASREngine
 from pipeline.audio import collect_media_files, load_media_16k
 from pipeline.postprocess import merge_binaural_segments
-from pipeline.subtitles import export_subtitles
+from pipeline.subtitles import export_subtitles, resolve_subtitle_path
 from pipeline.vad import WhisperVADSegmenter, resolve_vad_files
 
 
@@ -48,6 +48,17 @@ def build_arg_parser(defaults: dict) -> argparse.ArgumentParser:
     p.add_argument("--binaural_corr_threshold", type=float, default=defaults.get("binaural_corr_threshold", 0.85))
     p.add_argument("--binaural_label", choices=["tag", "dash", "none"], default=defaults.get("binaural_label", "tag"))
     p.add_argument("--save_ear_subtitles", action=argparse.BooleanOptionalAction, default=defaults.get("save_ear_subtitles", True))
+    p.add_argument(
+        "--ear_subdir",
+        default=defaults.get("ear_subdir", "LR"),
+        help="双耳分轨模式下 L/R 单耳字幕的存放子文件夹名（位于各格式目录下，默认 LR；填 none 则不额外建 LR 目录）",
+    )
+    p.add_argument(
+        "--split_ear_lr",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.get("split_ear_lr", True),
+        help="在单耳子目录下进一步拆分为 L/ 与 R/ 文件夹",
+    )
 
     p.add_argument("--vad", dest="vad_enabled", action=argparse.BooleanOptionalAction, default=defaults.get("vad_enabled", True))
     p.add_argument("--vad_model", default=defaults.get("vad_model", ""), help="Whisper-VAD ONNX 路径或目录")
@@ -65,6 +76,12 @@ def build_arg_parser(defaults: dict) -> argparse.ArgumentParser:
 
     default_fmts = ",".join(defaults.get("output_formats", ["srt"]))
     p.add_argument("--output_format", default=default_fmts, help="输出格式，逗号分隔，如 srt,vtt,lrc,txt,json")
+    p.add_argument(
+        "--format_subdir",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.get("format_subdir", True),
+        help="按字幕格式分目录存放（如 srt/、lrc/、vtt/、txt/、json/）",
+    )
     p.add_argument("--output_dir", default=defaults.get("output_dir", ""), help="输出目录（留空则输出到源文件同级目录或方式子目录）")
     p.add_argument(
         "--output_subdir",
@@ -156,8 +173,11 @@ def resolve_output_base(
     return media_path.with_suffix("")
 
 
-def all_outputs_exist(base_path: Path, formats: list[str]) -> bool:
-    return all(Path(f"{base_path}.{fmt}").exists() for fmt in formats)
+def all_outputs_exist(base_path: Path, formats: list[str], format_subdir: bool = True) -> bool:
+    return all(
+        resolve_subtitle_path(base_path, fmt, format_subdir=format_subdir).exists()
+        for fmt in formats
+    )
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -201,7 +221,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         base_out = resolve_output_base(
             mp, args.output_dir, output_subdir=effective_subdir, create_dir=False
         )
-        if not args.overwrite and all_outputs_exist(base_out, formats):
+        if not args.overwrite and all_outputs_exist(base_out, formats, format_subdir=args.format_subdir):
             print(f"[SKIP] 已存在全部目标输出，跳过: {mp.name}")
         else:
             pending_files.append(mp)
@@ -306,11 +326,37 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "asr_left_sec": res_l["elapsed_sec"],
                 "asr_right_sec": res_r["elapsed_sec"],
             }
-            written = export_subtitles(merged_segs, base_out, formats, meta=meta)
+            written = export_subtitles(
+                merged_segs,
+                base_out,
+                formats,
+                meta=meta,
+                format_subdir=args.format_subdir,
+            )
             if args.save_ear_subtitles:
                 ear_fmts = [f for f in formats if f in ("srt", "vtt", "lrc", "txt")] or ["srt"]
-                written.extend(export_subtitles(res_l["segments"], Path(f"{base_out}.L"), ear_fmts))
-                written.extend(export_subtitles(res_r["segments"], Path(f"{base_out}.R"), ear_fmts))
+                written.extend(
+                    export_subtitles(
+                        res_l["segments"],
+                        base_out,
+                        ear_fmts,
+                        format_subdir=args.format_subdir,
+                        ear_tag="L",
+                        ear_subdir=args.ear_subdir,
+                        split_ear_lr=args.split_ear_lr,
+                    )
+                )
+                written.extend(
+                    export_subtitles(
+                        res_r["segments"],
+                        base_out,
+                        ear_fmts,
+                        format_subdir=args.format_subdir,
+                        ear_tag="R",
+                        ear_subdir=args.ear_subdir,
+                        split_ear_lr=args.split_ear_lr,
+                    )
+                )
         else:
             res, vad_stats = run_single_channel(mode)
             meta = {
@@ -324,7 +370,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "peak_vram_mb": res["peak_vram_mb"],
             }
             written = export_subtitles(
-                res["segments"], base_out, formats, meta=meta, full_text=res["text"]
+                res["segments"],
+                base_out,
+                formats,
+                meta=meta,
+                full_text=res["text"],
+                format_subdir=args.format_subdir,
             )
 
         total_t = round(time.perf_counter() - t_file0, 2)

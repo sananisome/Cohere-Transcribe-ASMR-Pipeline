@@ -58,11 +58,14 @@ python infer.py <文件或目录...> [选项]
 | `--transcript_mode` | `verbatim` | `verbatim`（保留口语/感叹词）或 `clean`（剔除填充词） |
 | `--channel_mode` | `mix` | `mix` / `binaural`（自动分轨合并）/ `left` / `right` |
 | `--binaural_label` | `tag` | 双耳独有台词前缀：`tag`（`[L]`/`[R]`）、`dash`（`-`）或 `none` |
+| `--ear_subdir` | `LR` | 双耳分轨模式下 L/R 单耳字幕存放子文件夹（位于各格式目录下，如 `srt/LR/`；设为 `none` 则不额外建 `LR` 目录） |
+| `--split_ear_lr / --no-split_ear_lr` | `--split_ear_lr` | 在 `LR/` 下进一步拆分为 `L/` 与 `R/` 子目录（如 `srt/LR/L/`、`srt/LR/R/`） |
 | `--vad / --no-vad` | `--vad` | 是否启用 `TransWithAI/Whisper-Vad-EncDec-ASMR-onnx` |
 | `--vad_max_speech_s` | `25.0` | 单段最长秒数（25s 可兼顾防死循环与不断长句） |
 | `--vad_min_silence_ms` | `500` | 切段最小静音时长 |
 | `--timestamps / --no-timestamps` | `--timestamps` | 是否启用 10 ms 词级对齐细切字幕 |
 | `--output_format` | `srt` | 逗号分隔：`srt,vtt,lrc,txt,json` |
+| `--format_subdir / --no-format_subdir` | `--format_subdir` | 按字幕格式分目录存放（如 `<输出目录>/srt/`、`lrc/`、`vtt/`、`txt/`、`json/`） |
 | `--output_dir` | `""` | 自定义输出目录（留空则放在原文件旁） |
 | `--overwrite` | `False` | 强制重新转写并覆盖已存在的输出文件 |
 
