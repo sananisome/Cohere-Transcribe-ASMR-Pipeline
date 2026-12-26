@@ -93,7 +93,7 @@ python infer.py <文件或目录...> [选项]
    ```bash
    python -m modal token new
    ```
-2. **拖拽运行**：将文件或文件夹拖到 `运行(Modal云端GPU).bat` 上（默认申请原生支持 BF16 的 `L4` GPU 并跑双耳分轨），或执行：
+2. **拖拽运行**：将文件或文件夹拖到 `运行(Modal云端GPU).bat`（默认 L4 双耳分轨）或 `运行(Modal云端GPU-混音).bat`（L4 标准混音）上，或执行：
    ```bash
    python -m modal run modal_infer.py --gpu L4 --channel-mode binaural --output-format srt,lrc --input-path "音频路径"
    ```
