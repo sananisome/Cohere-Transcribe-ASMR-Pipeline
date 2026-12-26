@@ -211,6 +211,22 @@ class PipelineUnitTests(unittest.TestCase):
             self.assertEqual(base_explicit, explicit_dir / "track")
             self.assertTrue(explicit_dir.exists())
 
+    def test_resolve_vad_files_prefers_hf_local_cache(self):
+        from unittest import mock
+        from pipeline.vad import resolve_vad_files
+
+        calls = []
+
+        def fake_hf_dl(repo_id, filename, local_files_only=False):
+            calls.append((filename, local_files_only))
+            return f"/cache/hf/{filename}"
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("huggingface_hub.hf_hub_download", side_effect=fake_hf_dl):
+            onnx_p, meta_p = resolve_vad_files("", project_root=Path(td))
+        self.assertEqual(onnx_p, Path("/cache/hf/model.onnx"))
+        self.assertEqual(meta_p, Path("/cache/hf/model_metadata.json"))
+        self.assertEqual(calls, [("model.onnx", True), ("model_metadata.json", True)])
+
 
 if __name__ == "__main__":
     unittest.main()

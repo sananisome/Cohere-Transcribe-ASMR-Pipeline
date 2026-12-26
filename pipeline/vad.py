@@ -34,7 +34,22 @@ def resolve_vad_files(
 
     from huggingface_hub import hf_hub_download
 
-    print(f"[*] 未在本地找到 Whisper-VAD，正在从 {vad_repo} 下载...")
+    # Check Hugging Face local cache (e.g. Modal persistent Volume /cache/hf) before hitting network
+    try:
+        onnx_cached = Path(hf_hub_download(repo_id=vad_repo, filename="model.onnx", local_files_only=True))
+        meta_cached: Optional[Path] = None
+        try:
+            meta_cached = Path(
+                hf_hub_download(repo_id=vad_repo, filename="model_metadata.json", local_files_only=True)
+            )
+        except Exception:
+            meta_cached = None
+        print(f"[*] 已复用缓存的 Whisper-VAD: {onnx_cached}")
+        return onnx_cached, meta_cached
+    except Exception:
+        pass
+
+    print(f"[*] 未在本地或缓存找到 Whisper-VAD，正在从 {vad_repo} 下载...")
     onnx_dl = Path(hf_hub_download(repo_id=vad_repo, filename="model.onnx"))
     meta_dl: Optional[Path] = None
     try:
